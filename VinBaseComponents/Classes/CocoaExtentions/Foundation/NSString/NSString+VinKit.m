@@ -527,6 +527,23 @@
 }
 
 + (NSString *)vv_decimalStyleNumber:(id)number {
+    NSString *source = nil;
+    if ([number isKindOfClass:NSString.class]) {
+        source = [number copy];
+    } else if ([number isKindOfClass:NSNumber.class]) {
+        source = [number stringValue];
+    }
+    static NSString * const VVDecimalStyleCacheKey = @"com.vinkit.decimal.style.cache";
+    NSMutableDictionary *threadDictionary = NSThread.currentThread.threadDictionary;
+    NSCache<NSString *, NSString *> *cache = threadDictionary[VVDecimalStyleCacheKey];
+    if (!cache) {
+        cache = [NSCache new];
+        cache.countLimit = 128;
+        threadDictionary[VVDecimalStyleCacheKey] = cache;
+    }
+    NSString *cachedResult = source.length > 0 ? [cache objectForKey:source] : nil;
+    if (cachedResult) return cachedResult;
+
     NSNumberFormatter *formatter = [self vv_threadLocalFormatter];
     NSString *result = @"";
     if ([number isKindOfClass:NSString.class]) {
@@ -535,7 +552,9 @@
     }else if ([number isKindOfClass:NSNumber.class]){
         result = [formatter stringFromNumber:number];
     }
-    return ([result isKindOfClass:NSString.class] && result.length > 0) ? result : @"";
+    result = ([result isKindOfClass:NSString.class] && result.length > 0) ? result : @"";
+    if (source.length > 0) [cache setObject:result forKey:source];
+    return result;
 }
 
 
@@ -589,6 +608,29 @@
 
 @implementation NSString (Calculation)
 
+static NSDecimalNumber *VVComparisonDecimalNumber(NSString *value) {
+    NSString *source = ([value isKindOfClass:NSString.class] && value.length > 0) ? value : @"";
+    static NSString * const VVComparisonDecimalCacheKey = @"com.vinkit.number.comparison.decimal.cache";
+    NSMutableDictionary *threadDictionary = NSThread.currentThread.threadDictionary;
+    NSCache<NSString *, NSDecimalNumber *> *cache = threadDictionary[VVComparisonDecimalCacheKey];
+    if (!cache) {
+        cache = [NSCache new];
+        cache.countLimit = 256;
+        threadDictionary[VVComparisonDecimalCacheKey] = cache;
+    }
+    NSDecimalNumber *cachedValue = [cache objectForKey:source];
+    if (cachedValue) return cachedValue;
+
+    NSString *safeValue = [NSString vv_safeString:value];
+    NSDecimalNumber *decimalValue = [NSDecimalNumber decimalNumberWithString:safeValue];
+    [cache setObject:decimalValue forKey:[source copy]];
+    return decimalValue;
+}
+
+static NSComparisonResult VVCompareNumberStrings(NSString *left, NSString *right) {
+    return [VVComparisonDecimalNumber(left) compare:VVComparisonDecimalNumber(right)];
+}
+
 + (NSString *)vv_stringAbs:(NSString *)num {
     NSString *safeNum = [NSString vv_safeString:num];
     NSDecimalNumber *decimalNum = [NSDecimalNumber decimalNumberWithString:safeNum];
@@ -633,30 +675,15 @@
 }
 
 - (BOOL)vv_compareIsEqual:(NSString *)num {
-    NSString *safeSelf = [NSString vv_safeString:self];
-    NSString *safeNum = [NSString vv_safeString:num];
-    NSDecimalNumber *num1 = [NSDecimalNumber decimalNumberWithString:safeSelf];
-    NSDecimalNumber *num2 = [NSDecimalNumber decimalNumberWithString:safeNum];
-    NSComparisonResult result = [num1 compare:num2];
-    return result == NSOrderedSame;
+    return VVCompareNumberStrings(self, num) == NSOrderedSame;
 }
 
 - (BOOL)vv_compareIsGreater:(NSString *)num {
-    NSString *safeSelf = [NSString vv_safeString:self];
-    NSString *safeNum = [NSString vv_safeString:num];
-    NSDecimalNumber *num1 = [NSDecimalNumber decimalNumberWithString:safeSelf];
-    NSDecimalNumber *num2 = [NSDecimalNumber decimalNumberWithString:safeNum];
-    NSComparisonResult result = [num1 compare:num2];
-    return result == NSOrderedDescending;
+    return VVCompareNumberStrings(self, num) == NSOrderedDescending;
 }
 
 - (BOOL)vv_compareIsLess:(NSString *)num {
-    NSString *safeSelf = [NSString vv_safeString:self];
-    NSString *safeNum = [NSString vv_safeString:num];
-    NSDecimalNumber *num1 = [NSDecimalNumber decimalNumberWithString:safeSelf];
-    NSDecimalNumber *num2 = [NSDecimalNumber decimalNumberWithString:safeNum];
-    NSComparisonResult result = [num1 compare:num2];
-    return result == NSOrderedAscending;
+    return VVCompareNumberStrings(self, num) == NSOrderedAscending;
 }
 
 - (NSString *)vv_safePow:(NSUInteger)num {
