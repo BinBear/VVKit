@@ -167,9 +167,13 @@
     if ([self vv_isSimulator]) {
         return [NSString stringWithFormat:@"%s", getenv("SIMULATOR_MODEL_IDENTIFIER")];
     }
-    struct utsname systemInfo;
-    uname(&systemInfo);
-    return [NSString stringWithCString:systemInfo.machine encoding:NSUTF8StringEncoding];
+    static dispatch_once_t onceToken;
+    static NSString *model;
+    dispatch_once(&onceToken, ^{
+        struct utsname systemInfo;
+        uname(&systemInfo);
+        model = [NSString stringWithCString:systemInfo.machine encoding:NSUTF8StringEncoding];
+    });
 }
 
 + (NSString *)vv_deviceName {
@@ -501,7 +505,12 @@ static NSInteger _isSimulator = -1;
 #if TARGET_OS_SIMULATOR
         _isSimulator = 1;
 #else
-        _isSimulator = 0;
+        // Xcode 27.1 可能出现 TARGET_OS_SIMULATOR 编译期尚未定义的问题，所以这里再做个兜底
+        if ([NSProcessInfo processInfo].environment[@"SIMULATOR_UDID"] != nil) {
+            _isSimulator = 1;
+        } else {
+            _isSimulator = 0;
+        }
 #endif
     }
     return _isSimulator > 0;
