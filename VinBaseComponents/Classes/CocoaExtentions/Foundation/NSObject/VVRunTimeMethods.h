@@ -7,6 +7,7 @@
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 
 #define vv_ImpFuctoin(_imp, ...) \
 do { \
@@ -103,15 +104,11 @@ vv_ExchangeImplementations(Class _class, SEL _originSelector, SEL _newSelector) 
     return vv_ExchangeImplementationsInTwoClasses(_class, _originSelector, _class, _newSelector);
 }
 
-/**
- *  用 block 重写某个 class 的指定方法
- *  @param targetClass 要重写的 class
- *  @param targetSelector 要重写的 class 里的实例方法，注意如果该方法不存在于 targetClass 里，则什么都不做
- *  @param implementationBlock 该 block 必须返回一个 block，返回的 block 将被当成 targetSelector 的新实现，所以要在内部自己处理对 super 的调用，以及对当前调用方法的 self 的 class 的保护判断（因为如果 targetClass 的 targetSelector 是继承自父类的，targetClass 内部并没有重写这个方法，则我们这个函数最终重写的其实是父类的 targetSelector，所以会产生预期之外的 class 的影响，例如 targetClass 传进来  UIButton.class，则最终可能会影响到 UIView.class），implementationBlock 的参数里第一个为你要修改的 class，也即等同于 targetClass，第二个参数为你要修改的 selector，也即等同于 targetSelector，第三个参数是一个 block，用于获取 targetSelector 原本的实现，由于 IMP 可以直接当成 C 函数调用，所以可利用它来实现“调用 super”的效果，但由于 targetSelector 的参数个数、参数类型、返回值类型，都会影响 IMP 的调用写法，所以这个调用只能由业务自己写。
- */
+// 仅在安装时判断方法归属。继承方法在调用时从安装目标的父类查找，以便后续 Hook 生效。
 CG_INLINE BOOL
-vv_OverrideImplementation(Class targetClass, SEL targetSelector, id (^implementationBlock)(__unsafe_unretained Class originClass, SEL originCMD, IMP (^originalIMPProvider)(void))) {
-    if (!targetClass || !targetSelector || !implementationBlock) return NO;
+vv_InstallMethodOverride(Class targetClass, SEL targetSelector,
+                         id (^makeImplementation)(SEL selector, IMP originalImplementation, Class inheritingClass)) {
+    if (!targetClass || !targetSelector || !makeImplementation) return NO;
 
     Method originMethod = class_getInstanceMethod(targetClass, targetSelector);
     if (!originMethod) return NO;
@@ -119,26 +116,15 @@ vv_OverrideImplementation(Class targetClass, SEL targetSelector, id (^implementa
     IMP originalImplementation = method_getImplementation(originMethod);
     if (!originalImplementation) return NO;
 
-    BOOL hasOverride = vv_HasOverrideSuperclassMethod(targetClass, targetSelector);
-
-    // 以 block 的方式达到实时获取初始方法的 IMP 的目的，从而避免先 swizzle 了 subclass 的方法，再 swizzle superclass 的方法，会发现前者调用时不会触发后者 swizzle 后的版本的 bug。
-    IMP (^originalIMPProvider)(void) = ^IMP(void) {
-        if (hasOverride) {
-            return originalImplementation;
-        }
-
-        Class superclass = class_getSuperclass(targetClass);
-        IMP currentImplementation = superclass ? class_getMethodImplementation(superclass, targetSelector) : NULL;
-        return currentImplementation ?: originalImplementation;
-    };
-
-    id newImplementationBlock = implementationBlock(targetClass, targetSelector, originalIMPProvider);
+    Class superclass = class_getSuperclass(targetClass);
+    BOOL isInherited = superclass && originMethod == class_getInstanceMethod(superclass, targetSelector);
+    id newImplementationBlock = makeImplementation(targetSelector, originalImplementation, isInherited ? targetClass : Nil);
     if (!newImplementationBlock) return NO;
 
     IMP newImplementation = imp_implementationWithBlock(newImplementationBlock);
     if (!newImplementation) return NO;
 
-    if (hasOverride) {
+    if (!isInherited) {
         method_setImplementation(originMethod, newImplementation);
         return YES;
     }
@@ -153,6 +139,29 @@ vv_OverrideImplementation(Class targetClass, SEL targetSelector, id (^implementa
     return added;
 }
 
+CG_INLINE IMP
+vv_ResolveOriginalIMP(Class inheritingClass, SEL selector, IMP originalImplementation) {
+    // 带返回值的方法继续以原签名调用 IMP，由编译器处理各架构的返回值约定。
+    if (!inheritingClass) return originalImplementation;
+    return class_getMethodImplementation(class_getSuperclass(inheritingClass), selector) ?: originalImplementation;
+}
+
+/**
+ *  用 block 重写某个 class 的指定方法
+ *  @param targetClass 要重写的 class
+ *  @param targetSelector 要重写的 class 里的实例方法，注意如果该方法不存在于 targetClass 里，则什么都不做
+ *  @param implementationBlock 返回指定方法的新实现。originalIMPProvider 为本类方法提供替换前的 IMP，为继承方法提供父类当前的 IMP。请按原方法的签名调用该指针。
+ */
+CG_INLINE BOOL
+vv_OverrideImplementation(Class targetClass, SEL targetSelector, id (^implementationBlock)(__unsafe_unretained Class originClass, SEL originCMD, IMP (^originalIMPProvider)(void))) {
+    if (!implementationBlock) return NO;
+    return vv_InstallMethodOverride(targetClass, targetSelector, ^id(SEL originCMD, IMP originalImplementation, Class inheritingClass) {
+        return implementationBlock(targetClass, originCMD, ^IMP(void) {
+            return vv_ResolveOriginalIMP(inheritingClass, originCMD, originalImplementation);
+        });
+    });
+}
+
 /**
  *  用 block 重写某个 class 的某个无参数且返回值为 void 的方法，会自动在调用 block 之前先调用该方法原本的实现。
  *  @param targetClass 要重写的 class
@@ -163,18 +172,17 @@ CG_INLINE BOOL
 vv_ExtendImplementationOfVoidMethodWithoutArguments(Class targetClass, SEL targetSelector, void (^implementationBlock)(__kindof NSObject *selfObject)) {
     if (!implementationBlock) return NO;
 
-    return vv_OverrideImplementation(targetClass, targetSelector, ^id(__unsafe_unretained Class originClass, SEL originCMD, IMP (^originalIMPProvider)(void)) {
-        BOOL resolvesOriginalDynamically = !vv_HasOverrideSuperclassMethod(originClass, originCMD);
-        IMP cachedOriginalImplementation = resolvesOriginalDynamically ? NULL : originalIMPProvider();
-        void (^block)(__unsafe_unretained __kindof NSObject *selfObject) = ^(__unsafe_unretained __kindof NSObject *selfObject) {
-            IMP originalImplementation = vv_OriginalImplementation(resolvesOriginalDynamically,
-                                                                    cachedOriginalImplementation,
-                                                                    originalIMPProvider);
-            void (*originSelectorIMP)(id, SEL) = (void (*)(id, SEL))originalImplementation;
-            originSelectorIMP(selfObject, originCMD);
-
-            implementationBlock(selfObject);
-        };
+    return vv_InstallMethodOverride(targetClass, targetSelector, ^id(SEL originCMD, IMP installedIMP, Class inheritingClass) {
+        void (^block)(__unsafe_unretained __kindof NSObject *) = inheritingClass
+            ? ^(__unsafe_unretained __kindof NSObject *selfObject) {
+                struct objc_super parent = { selfObject, class_getSuperclass(inheritingClass) };
+                ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&parent, originCMD);
+                implementationBlock(selfObject);
+            }
+            : ^(__unsafe_unretained __kindof NSObject *selfObject) {
+                ((void (*)(id, SEL))installedIMP)(selfObject, originCMD);
+                implementationBlock(selfObject);
+            };
         #if __has_feature(objc_arc)
         return block;
         #else
@@ -190,13 +198,11 @@ vv_ExtendImplementationOfVoidMethodWithoutArguments(Class targetClass, SEL targe
  *  @param _returnType 返回值的数据类型
  *  @param _implementationBlock 格式为 ^_returnType(NSObject *selfObject, _returnType originReturnValue) {}，内容即为 targetSelector 的自定义实现，直接将你的实现写进去即可，不需要管 super 的调用。第一个参数 selfObject 代表当前正在调用这个方法的对象，也即 self 指针；第二个参数 originReturnValue 代表 super 的返回值，具体类型请自行填写
  */
-#define vv_ExtendImplementationOfNonVoidMethodWithoutArguments(_targetClass, _targetSelector, _returnType, _implementationBlock) vv_OverrideImplementation((_targetClass), (_targetSelector), ^id(__unsafe_unretained Class originClass, SEL originCMD, IMP (^originalIMPProvider)(void)) {\
+#define vv_ExtendImplementationOfNonVoidMethodWithoutArguments(_targetClass, _targetSelector, _returnType, _implementationBlock) vv_InstallMethodOverride((_targetClass), (_targetSelector), ^id(SEL originCMD, IMP installedIMP, Class inheritingClass) {\
             __typeof__(_implementationBlock) extensionBlock = [_implementationBlock copy];\
             if (!extensionBlock) return nil;\
-            BOOL resolvesOriginalDynamically = !vv_HasOverrideSuperclassMethod(originClass, originCMD);\
-            IMP cachedOriginalImplementation = resolvesOriginalDynamically ? NULL : originalIMPProvider();\
             return ^_returnType (__unsafe_unretained __kindof NSObject *selfObject) {\
-                IMP originalImplementation = vv_OriginalImplementation(resolvesOriginalDynamically, cachedOriginalImplementation, originalIMPProvider);\
+                IMP originalImplementation = vv_ResolveOriginalIMP(inheritingClass, originCMD, installedIMP);\
                 _returnType (*originSelectorIMP)(id, SEL) = (_returnType (*)(id, SEL))originalImplementation;\
                 _returnType result = originSelectorIMP(selfObject, originCMD);\
                 return extensionBlock(selfObject, result);\
@@ -210,28 +216,34 @@ vv_ExtendImplementationOfVoidMethodWithoutArguments(Class targetClass, SEL targe
  *  @param _argumentType targetSelector 的参数类型
  *  @param _implementationBlock 格式为 ^(NSObject *selfObject, _argumentType firstArgv) {}，内容即为 targetSelector 的自定义实现，直接将你的实现写进去即可，不需要管 super 的调用。第一个参数 selfObject 代表当前正在调用这个方法的对象，也即 self 指针；第二个参数 firstArgv 代表 targetSelector 被调用时传进来的第一个参数，具体的类型请自行填写
  */
-#define vv_ExtendImplementationOfVoidMethodWithSingleArgument(_targetClass, _targetSelector, _argumentType, _implementationBlock) vv_OverrideImplementation((_targetClass), (_targetSelector), ^id(__unsafe_unretained Class originClass, SEL originCMD, IMP (^originalIMPProvider)(void)) {\
+#define vv_ExtendImplementationOfVoidMethodWithSingleArgument(_targetClass, _targetSelector, _argumentType, _implementationBlock) vv_InstallMethodOverride((_targetClass), (_targetSelector), ^id(SEL originCMD, IMP installedIMP, Class inheritingClass) {\
         __typeof__(_implementationBlock) extensionBlock = [_implementationBlock copy];\
         if (!extensionBlock) return nil;\
-        BOOL resolvesOriginalDynamically = !vv_HasOverrideSuperclassMethod(originClass, originCMD);\
-        IMP cachedOriginalImplementation = resolvesOriginalDynamically ? NULL : originalIMPProvider();\
+        if (inheritingClass) {\
+            return ^(__unsafe_unretained __kindof NSObject *selfObject, _argumentType firstArgv) {\
+                struct objc_super parent = { selfObject, class_getSuperclass(inheritingClass) };\
+                ((void (*)(struct objc_super *, SEL, _argumentType))objc_msgSendSuper)(&parent, originCMD, firstArgv);\
+                extensionBlock(selfObject, firstArgv);\
+            };\
+        }\
         return ^(__unsafe_unretained __kindof NSObject *selfObject, _argumentType firstArgv) {\
-            IMP originalImplementation = vv_OriginalImplementation(resolvesOriginalDynamically, cachedOriginalImplementation, originalIMPProvider);\
-            void (*originSelectorIMP)(id, SEL, _argumentType) = (void (*)(id, SEL, _argumentType))originalImplementation;\
-            originSelectorIMP(selfObject, originCMD, firstArgv);\
+            ((void (*)(id, SEL, _argumentType))installedIMP)(selfObject, originCMD, firstArgv);\
             extensionBlock(selfObject, firstArgv);\
         };\
     })
 
-#define ExtendImplementationOfVoidMethodWithTwoArguments(_targetClass, _targetSelector, _argumentType1, _argumentType2, _implementationBlock) vv_OverrideImplementation((_targetClass), (_targetSelector), ^id(__unsafe_unretained Class originClass, SEL originCMD, IMP (^originalIMPProvider)(void)) {\
+#define ExtendImplementationOfVoidMethodWithTwoArguments(_targetClass, _targetSelector, _argumentType1, _argumentType2, _implementationBlock) vv_InstallMethodOverride((_targetClass), (_targetSelector), ^id(SEL originCMD, IMP installedIMP, Class inheritingClass) {\
         __typeof__(_implementationBlock) extensionBlock = [_implementationBlock copy];\
         if (!extensionBlock) return nil;\
-        BOOL resolvesOriginalDynamically = !vv_HasOverrideSuperclassMethod(originClass, originCMD);\
-        IMP cachedOriginalImplementation = resolvesOriginalDynamically ? NULL : originalIMPProvider();\
+        if (inheritingClass) {\
+            return ^(__unsafe_unretained __kindof NSObject *selfObject, _argumentType1 firstArgv, _argumentType2 secondArgv) {\
+                struct objc_super parent = { selfObject, class_getSuperclass(inheritingClass) };\
+                ((void (*)(struct objc_super *, SEL, _argumentType1, _argumentType2))objc_msgSendSuper)(&parent, originCMD, firstArgv, secondArgv);\
+                extensionBlock(selfObject, firstArgv, secondArgv);\
+            };\
+        }\
         return ^(__unsafe_unretained __kindof NSObject *selfObject, _argumentType1 firstArgv, _argumentType2 secondArgv) {\
-            IMP originalImplementation = vv_OriginalImplementation(resolvesOriginalDynamically, cachedOriginalImplementation, originalIMPProvider);\
-            void (*originSelectorIMP)(id, SEL, _argumentType1, _argumentType2) = (void (*)(id, SEL, _argumentType1, _argumentType2))originalImplementation;\
-            originSelectorIMP(selfObject, originCMD, firstArgv, secondArgv);\
+            ((void (*)(id, SEL, _argumentType1, _argumentType2))installedIMP)(selfObject, originCMD, firstArgv, secondArgv);\
             extensionBlock(selfObject, firstArgv, secondArgv);\
         };\
     })
@@ -242,26 +254,22 @@ vv_ExtendImplementationOfVoidMethodWithoutArguments(Class targetClass, SEL targe
  *  @param targetSelector 要重写的 class 里的实例方法，注意如果该方法不存在于 targetClass 里，则什么都不做，注意该方法必须带一个参数，返回值不为空
  *  @param implementationBlock，格式为 ^_returnType (NSObject *selfObject, _argumentType firstArgv, _returnType originReturnValue){}，内容也即 targetSelector 的自定义实现，直接将你的实现写进去即可，不需要管 super 的调用。第一个参数 selfObject 代表当前正在调用这个方法的对象，也即 self 指针；第二个参数 firstArgv 代表 targetSelector 被调用时传进来的第一个参数，具体的类型请自行填写；第三个参数 originReturnValue 代表 super 的返回值，具体类型请自行填写
  */
-#define vv_ExtendImplementationOfNonVoidMethodWithSingleArgument(_targetClass, _targetSelector, _argumentType, _returnType, _implementationBlock) vv_OverrideImplementation((_targetClass), (_targetSelector), ^id(__unsafe_unretained Class originClass, SEL originCMD, IMP (^originalIMPProvider)(void)) {\
+#define vv_ExtendImplementationOfNonVoidMethodWithSingleArgument(_targetClass, _targetSelector, _argumentType, _returnType, _implementationBlock) vv_InstallMethodOverride((_targetClass), (_targetSelector), ^id(SEL originCMD, IMP installedIMP, Class inheritingClass) {\
         __typeof__(_implementationBlock) extensionBlock = [_implementationBlock copy];\
         if (!extensionBlock) return nil;\
-        BOOL resolvesOriginalDynamically = !vv_HasOverrideSuperclassMethod(originClass, originCMD);\
-        IMP cachedOriginalImplementation = resolvesOriginalDynamically ? NULL : originalIMPProvider();\
         return ^_returnType (__unsafe_unretained __kindof NSObject *selfObject, _argumentType firstArgv) {\
-            IMP originalImplementation = vv_OriginalImplementation(resolvesOriginalDynamically, cachedOriginalImplementation, originalIMPProvider);\
+            IMP originalImplementation = vv_ResolveOriginalIMP(inheritingClass, originCMD, installedIMP);\
             _returnType (*originSelectorIMP)(id, SEL, _argumentType) = (_returnType (*)(id, SEL, _argumentType))originalImplementation;\
             _returnType result = originSelectorIMP(selfObject, originCMD, firstArgv);\
             return extensionBlock(selfObject, firstArgv, result);\
         };\
     })
 
-#define vv_ExtendImplementationOfNonVoidMethodWithTwoArguments(_targetClass, _targetSelector, _argumentType1, _argumentType2, _returnType, _implementationBlock) vv_OverrideImplementation((_targetClass), (_targetSelector), ^id(__unsafe_unretained Class originClass, SEL originCMD, IMP (^originalIMPProvider)(void)) {\
+#define vv_ExtendImplementationOfNonVoidMethodWithTwoArguments(_targetClass, _targetSelector, _argumentType1, _argumentType2, _returnType, _implementationBlock) vv_InstallMethodOverride((_targetClass), (_targetSelector), ^id(SEL originCMD, IMP installedIMP, Class inheritingClass) {\
         __typeof__(_implementationBlock) extensionBlock = [_implementationBlock copy];\
         if (!extensionBlock) return nil;\
-        BOOL resolvesOriginalDynamically = !vv_HasOverrideSuperclassMethod(originClass, originCMD);\
-        IMP cachedOriginalImplementation = resolvesOriginalDynamically ? NULL : originalIMPProvider();\
         return ^_returnType (__unsafe_unretained __kindof NSObject *selfObject, _argumentType1 firstArgv, _argumentType2 secondArgv) {\
-            IMP originalImplementation = vv_OriginalImplementation(resolvesOriginalDynamically, cachedOriginalImplementation, originalIMPProvider);\
+            IMP originalImplementation = vv_ResolveOriginalIMP(inheritingClass, originCMD, installedIMP);\
             _returnType (*originSelectorIMP)(id, SEL, _argumentType1, _argumentType2) = (_returnType (*)(id, SEL, _argumentType1, _argumentType2))originalImplementation;\
             _returnType result = originSelectorIMP(selfObject, originCMD, firstArgv, secondArgv);\
             return extensionBlock(selfObject, firstArgv, secondArgv, result);\
